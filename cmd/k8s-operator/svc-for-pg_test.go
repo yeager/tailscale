@@ -8,24 +8,31 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand/v2"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
 	"go.uber.org/zap"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"tailscale.com/client/tailscale/v2"
 
+	"tailscale.com/ipn"
 	tsoperator "tailscale.com/k8s-operator"
 	tsapi "tailscale.com/k8s-operator/apis/v1alpha1"
+	"tailscale.com/k8s-operator/reconciler/tailscaled"
 	"tailscale.com/k8s-operator/tsclient"
 	"tailscale.com/kube/ingressservices"
 	"tailscale.com/kube/kubetypes"
@@ -549,4 +556,203 @@ func setupTestService(t *testing.T, svcName string, hostname string, clusterIP s
 	mustCreate(t, fc, eps)
 
 	return svc, eps
+}
+
+// TestServicePGReconciler_CleanupOnAnnotationRemoved is a regression test for
+// the case where the tailscale.com/proxy-group annotation is removed from a
+// Service that was previously exposed on a ProxyGroup. The reconciler must
+// clean up the Tailscale Service and remove its finalizer even though the
+// annotation (the only in-object record of the ProxyGroup) is gone, otherwise
+// the Tailscale Service leaks and the Service wedges forever on delete.
+func TestServicePGReconciler_CleanupOnAnnotationRemoved(t *testing.T) {
+	svcPGR, stateSecret, fc, ft, _ := setupServiceTest(t)
+
+	svc, _ := setupTestService(t, "test-service", "", "4.1.6.7", fc, stateSecret)
+	expectReconciled(t, svcPGR, "default", svc.Name)
+
+	verifyTailscaleService(t, ft, fmt.Sprintf("svc:default-%s", svc.Name), []string{"do-not-validate"})
+
+	// The finalizer must encode the ProxyGroup name so cleanup can recover it
+	// once the annotation is gone.
+	got := &corev1.Service{}
+	if err := fc.Get(t.Context(), types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name}, got); err != nil {
+		t.Fatalf("getting Service: %v", err)
+	}
+	wantFinalizer := "test-pg.tailscale.com/service-pg-finalizer"
+	if !slices.Contains(got.Finalizers, wantFinalizer) {
+		t.Fatalf("finalizers = %v, want to contain %q", got.Finalizers, wantFinalizer)
+	}
+
+	// Remove the ProxyGroup annotation.
+	mustUpdate(t, fc, svc.Namespace, svc.Name, func(s *corev1.Service) {
+		delete(s.Annotations, AnnotationProxyGroup)
+	})
+	expectReconciled(t, svcPGR, "default", svc.Name)
+
+	// The Tailscale Service must be cleaned up.
+	if _, err := ft.VIPServices().Get(t.Context(), fmt.Sprintf("svc:default-%s", svc.Name)); err == nil {
+		t.Fatalf("Tailscale Service svc:default-%s not cleaned up after annotation removal", svc.Name)
+	} else if !tailscale.IsNotFound(err) {
+		t.Fatalf("unexpected error getting Tailscale Service: %v", err)
+	}
+
+	// The finalizer must be removed so the Service does not wedge on delete.
+	if err := fc.Get(t.Context(), types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name}, got); err != nil {
+		t.Fatalf("getting Service: %v", err)
+	}
+	if slices.ContainsFunc(got.Finalizers, isServicePGFinalizer) {
+		t.Fatalf("service-pg finalizer not removed after annotation removal, finalizers = %v", got.Finalizers)
+	}
+}
+
+// TestServicePGReconciler_MigratesLegacyFinalizer verifies that a Service
+// carrying the bare legacy finalizer (set by an older operator) is migrated to
+// the ProxyGroup-encoded finalizer on reconcile, so a later annotation removal
+// remains recoverable.
+func TestServicePGReconciler_MigratesLegacyFinalizer(t *testing.T) {
+	svcPGR, stateSecret, fc, ft, _ := setupServiceTest(t)
+
+	svc, _ := setupTestService(t, "test-service", "", "4.1.6.7", fc, stateSecret)
+	mustUpdate(t, fc, svc.Namespace, svc.Name, func(s *corev1.Service) {
+		s.Finalizers = append(s.Finalizers, svcPGFinalizerName)
+	})
+
+	expectReconciled(t, svcPGR, "default", svc.Name)
+	verifyTailscaleService(t, ft, fmt.Sprintf("svc:default-%s", svc.Name), []string{"do-not-validate"})
+
+	got := &corev1.Service{}
+	if err := fc.Get(t.Context(), types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name}, got); err != nil {
+		t.Fatalf("getting Service: %v", err)
+	}
+	if slices.Contains(got.Finalizers, svcPGFinalizerName) {
+		t.Fatalf("bare legacy finalizer not migrated, finalizers = %v", got.Finalizers)
+	}
+	wantFinalizer := "test-pg.tailscale.com/service-pg-finalizer"
+	if !slices.Contains(got.Finalizers, wantFinalizer) {
+		t.Fatalf("finalizers = %v, want to contain %q", got.Finalizers, wantFinalizer)
+	}
+}
+
+func TestProxyGroupFromServiceFinalizers(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		finalizers []string
+		wantPG     string
+		wantOK     bool
+	}{
+		{"encoded", []string{"test-pg.tailscale.com/service-pg-finalizer"}, "test-pg", true},
+		{"legacy_bare", []string{"tailscale.com/service-pg-finalizer"}, "", true},
+		{"none", []string{"tailscale.com/finalizer"}, "", false},
+		{"empty", nil, "", false},
+		{"encoded_among_others", []string{"tailscale.com/finalizer", "my-pg.tailscale.com/service-pg-finalizer"}, "my-pg", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			svc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Finalizers: tt.finalizers}}
+			gotPG, gotOK := proxyGroupFromServiceFinalizers(svc)
+			if gotPG != tt.wantPG || gotOK != tt.wantOK {
+				t.Errorf("proxyGroupFromServiceFinalizers() = (%q, %v), want (%q, %v)", gotPG, gotOK, tt.wantPG, tt.wantOK)
+			}
+		})
+	}
+}
+
+// TestServicePGReconciler_OptimisticLockErrorRequeues fails the update to the
+// ProxyGroup's ingress config ConfigMap, which the reconciler doesn't watch,
+// so a dropped request is only retried by the requeue.
+func TestServicePGReconciler_OptimisticLockErrorRequeues(t *testing.T) {
+	svcPGR, stateSecret, fc, _, _ := setupServiceTest(t)
+	svc, _ := setupTestService(t, "test-svc", "", "1.2.3.4", fc, stateSecret)
+
+	svcPGR.Client = interceptor.NewClient(fc.(client.WithWatch), interceptor.Funcs{
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			if cm, ok := obj.(*corev1.ConfigMap); ok {
+				return apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, cm.Name, errors.New(optimisticLockErrorMsg))
+			}
+			return c.Update(ctx, obj, opts...)
+		},
+	})
+	expectRequeue(t, svcPGR, "default", svc.Name)
+}
+
+func TestServicePGReconciler_LoadBalancerAddressFamilies(t *testing.T) {
+	const vip6 = "fd7a:115c:a1e0::1234"
+	for _, tt := range []struct {
+		name       string
+		clusterIPs []string
+		want       []string
+	}{
+		{"ipv4", []string{"10.0.0.1"}, []string{vipTestIP}},
+		{"ipv6", []string{"fd00::1"}, []string{vip6}},
+		{"dual-stack", []string{"10.0.0.1", "fd00::1"}, []string{vipTestIP, vip6}},
+		{"ipv6-primary-dual-stack", []string{"fd00::1", "10.0.0.1"}, []string{vipTestIP, vip6}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			r, state, fc, ft, _ := setupServiceTest(t)
+			svc, _ := setupTestService(t, "family-test", "", "10.0.0.1", fc, state)
+			expectReconciled(t, r, svc.Namespace, svc.Name)
+			serviceName := "svc:default-family-test"
+			tsSvc := ft.vipServices[serviceName]
+			tsSvc.Addrs = []string{vipTestIP, vip6}
+			ft.vipServices[serviceName] = tsSvc
+			cfg := ingressservices.Config{}
+			mustUpdate(t, fc, svc.Namespace, svc.Name, func(s *corev1.Service) {
+				s.Spec.ClusterIP = tt.clusterIPs[0]
+				s.Spec.ClusterIPs = tt.clusterIPs
+				s.Spec.IPFamilies = nil
+				for _, cip := range tt.clusterIPs {
+					ip := netip.MustParseAddr(cip)
+					if ip.Is4() {
+						s.Spec.IPFamilies = append(s.Spec.IPFamilies, corev1.IPv4Protocol)
+						cfg.IPv4Mapping = &ingressservices.Mapping{ClusterIP: ip, TailscaleServiceIP: netip.MustParseAddr(vipTestIP)}
+					} else {
+						s.Spec.IPFamilies = append(s.Spec.IPFamilies, corev1.IPv6Protocol)
+						cfg.IPv6Mapping = &ingressservices.Mapping{ClusterIP: ip, TailscaleServiceIP: netip.MustParseAddr(vip6)}
+					}
+				}
+			})
+			pr := tailscaled.Prefs{}
+			pr.Config.NodeID = "family-test"
+			pr.Config.UserProfile.LoginName = "proxy.test.ts.net"
+			pr.AdvertiseServices = []string{serviceName}
+			profile, err := json.Marshal(pr)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustUpdate(t, fc, state.Namespace, state.Name, func(s *corev1.Secret) {
+				s.Labels = pgSecretLabels("test-pg", kubetypes.LabelSecretTypeState)
+				mak.Set(&s.Data, string(ipn.CurrentProfileStateKey), []byte("family-profile"))
+				mak.Set(&s.Data, "family-profile", profile)
+			})
+			status := ingressservices.Status{Configs: ingressservices.Configs{serviceName: cfg}, PodIPv4: "4.3.2.1"}
+			data, err := json.Marshal(status)
+			if err != nil {
+				t.Fatal(err)
+			}
+			mustUpdate(t, fc, state.Namespace, state.Name, func(s *corev1.Secret) {
+				mak.Set(&s.Data, ingressservices.IngressConfigKey, data)
+			})
+			expectReconciled(t, r, svc.Namespace, svc.Name)
+			got := new(corev1.Service)
+			if err := fc.Get(t.Context(), client.ObjectKeyFromObject(svc), got); err != nil {
+				t.Fatal(err)
+			}
+			var ips []string
+			for _, ing := range got.Status.LoadBalancer.Ingress {
+				ips = append(ips, ing.IP)
+			}
+			if !slices.Equal(ips, tt.want) {
+				t.Fatalf("status addresses = %v, want %v", ips, tt.want)
+			}
+			mustUpdate(t, fc, state.Namespace, state.Name, func(s *corev1.Secret) {
+				delete(s.Data, string(ipn.CurrentProfileStateKey))
+			})
+			expectReconciled(t, r, svc.Namespace, svc.Name)
+			if err := fc.Get(t.Context(), client.ObjectKeyFromObject(svc), got); err != nil {
+				t.Fatal(err)
+			}
+			if len(got.Status.LoadBalancer.Ingress) != 0 {
+				t.Fatalf("unready proxy retained status: %v", got.Status.LoadBalancer.Ingress)
+			}
+		})
+	}
 }

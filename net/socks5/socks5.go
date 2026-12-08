@@ -28,7 +28,7 @@ import (
 
 	"tailscale.com/syncs"
 	"tailscale.com/types/logger"
-	"tailscale.com/types/nettype"
+	"tailscale.com/util/pipetcp"
 )
 
 // Authentication METHODs described in RFC 1928, section 3.
@@ -240,16 +240,6 @@ func (c *Conn) handleTCP() error {
 	}
 	defer srv.Close()
 
-	// As of 2026-09-16, `srv.dial` always returns either a TCPConn-type
-	// connection, or such a connection wrapped by a [tsdial.sysConn],
-	// which passes down calls to half-close the connection to its
-	// underlying Conn.
-	srvHalfCloser, srvIsHalfCloser := srv.(nettype.HalfCloser)
-	// As of 2026-09-16, `c.clientConn` always originates from a TCP listener,
-	// sometimes split up by [proxymux.SplitSOCKSAndHTTP], which passes down
-	// calls to half-close the connection to its underlying Conn.
-	clientHalfCloser, clientIsHalfCloser := c.clientConn.(nettype.HalfCloser)
-
 	localAddr := srv.LocalAddr().String()
 	serverAddr, serverPort, err := splitHostPort(localAddr)
 	if err != nil {
@@ -271,39 +261,14 @@ func (c *Conn) handleTCP() error {
 	}
 	c.clientConn.Write(buf)
 
-	errc := make(chan error, 2)
-	go func() {
-		_, err := io.Copy(c.clientConn, srv)
-		if err != nil {
-			err = fmt.Errorf("from backend to client: %w", err)
-		}
-		if clientIsHalfCloser {
-			err = errors.Join(err, clientHalfCloser.CloseWrite())
-		}
-		if srvIsHalfCloser {
-			err = errors.Join(srvHalfCloser.CloseRead())
-		}
-		errc <- err
-	}()
-	go func() {
-		_, err := io.Copy(srv, c.clientConn)
-		if err != nil {
-			err = fmt.Errorf("from client to backend: %w", err)
-		}
-		if clientIsHalfCloser {
-			err = errors.Join(err, clientHalfCloser.CloseRead())
-		}
-		if srvIsHalfCloser {
-			err = errors.Join(srvHalfCloser.CloseWrite())
-		}
-		errc <- err
-	}()
-	// Wait for both sides of the connection to close.
-	var errs []error
-	for range 2 {
-		errs = append(errs, <-errc)
-	}
-	return errors.Join(errs...)
+	// [pipetcp.Pipe] requires that the destination in both of these calls
+	// supports closing the write half of its connection. As of 2026-09-16,
+	// both ends of a proxied connection support half-closing:
+	// [Server.dial] returns a [*net.TCPConn], possibly wrapped by a
+	// tsdial.sysConn, and the client connection comes from a TCP listener,
+	// possibly wrapped by proxymux.SplitSOCKSAndHTTP. Both wrappers pass
+	// half-closes through to the underlying connection.
+	return pipetcp.Pipe(srv, c.clientConn)
 }
 
 func (c *Conn) handleUDP() error {

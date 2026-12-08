@@ -35,10 +35,6 @@ const (
 	authAPIServerProxySAName = "kube-apiserver-auth-proxy"
 )
 
-func pgNodePortServiceName(proxyGroupName string, replica int32) string {
-	return fmt.Sprintf("%s-%d-nodeport", proxyGroupName, replica)
-}
-
 func pgNodePortService(pg *tsapi.ProxyGroup, name string, namespace string) *corev1.Service {
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{
@@ -93,6 +89,9 @@ func pgStatefulSet(pg *tsapi.ProxyGroup, namespace, image, tsFirewallMode string
 		OwnerReferences: pgOwnerReference(pg),
 	}
 	ss.Spec.Replicas = new(pgReplicas(pg))
+	// Start Pods in parallel so one that isn't ready yet, e.g. while its
+	// device awaits approval, doesn't hold back the others.
+	ss.Spec.PodManagementPolicy = appsv1.ParallelPodManagement
 	ss.Spec.Selector = &metav1.LabelSelector{
 		MatchLabels: pgLabels(pg.Name, nil),
 	}
@@ -289,8 +288,9 @@ func pgStatefulSet(pg *tsapi.ProxyGroup, namespace, image, tsFirewallMode string
 	// accessible to the whole cluster network (in the absence of NetworkPolicy
 	// rules).
 	//
-	// TODO(tomhjp): add a readiness probe or gate to Ingress Pods. There is a
-	// small window where the Pod is marked ready but routing can still fail.
+	// TODO(tomhjp): run the readiness probe on Ingress Pods by default. Until a
+	// ProxyClass sets it, there is a small window where the Pod is marked ready
+	// but routing can still fail.
 	if pg.Spec.Type == tsapi.ProxyGroupTypeEgress && !hasLocalAddrPortSet(proxyClass) {
 		c.Lifecycle = &corev1.Lifecycle{
 			PreStop: &corev1.LifecycleHandler{
@@ -329,7 +329,8 @@ func kubeAPIServerStatefulSet(pg *tsapi.ProxyGroup, namespace, image string, por
 			OwnerReferences: pgOwnerReference(pg),
 		},
 		Spec: appsv1.StatefulSetSpec{
-			Replicas: new(pgReplicas(pg)),
+			Replicas:            new(pgReplicas(pg)),
+			PodManagementPolicy: appsv1.ParallelPodManagement,
 			Selector: &metav1.LabelSelector{
 				MatchLabels: pgLabels(pg.Name, nil),
 			},
@@ -564,14 +565,17 @@ func isAuthAPIServerProxy(pg *tsapi.ProxyGroup) bool {
 		*pg.Spec.KubeAPIServer.Mode == tsapi.APIServerProxyModeAuth
 }
 
+// pgStateSecrets returns the state Secrets for each replica of the ProxyGroup.
+// The state Secrets have no owner reference. The ProxyGroup finalizer reads
+// them to find the tailnet devices, so a foreground delete must not remove
+// them first. ProxyGroupReconciler.maybeCleanup deletes them.
 func pgStateSecrets(pg *tsapi.ProxyGroup, namespace string) (secrets []*corev1.Secret) {
 	for i := range pgReplicas(pg) {
 		secrets = append(secrets, &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:            pgStateSecretName(pg.Name, i),
-				Namespace:       namespace,
-				Labels:          pgSecretLabels(pg.Name, kubetypes.LabelSecretTypeState),
-				OwnerReferences: pgOwnerReference(pg),
+				Name:      pgStateSecretName(pg.Name, i),
+				Namespace: namespace,
+				Labels:    pgSecretLabels(pg.Name, kubetypes.LabelSecretTypeState),
 			},
 		})
 	}
